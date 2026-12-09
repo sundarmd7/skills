@@ -1,0 +1,332 @@
+---
+name: voice-rag-crawler
+description: |
+  Build a Voice-RAG knowledge base from a single starting URL and ALL of its
+  downstream sub-pages (never upstream, never siblings). Use this skill when
+  the user gives a specific service page, docs section, or sub-portal URL and
+  wants a RAG-ready Markdown knowledge base produced from it — especially when
+  the source language is not English (the skill always emits English output)
+  and when the user wants explicit per-branch yes/no approval before any
+  crawling happens. Triggers on phrases like "voice RAG", "build a KB from
+  this page", "crawl this and everything under it", "downstream only",
+  "ask me before each branch", or any request that pairs a single seed URL
+  with the requirement of strict hierarchy containment and translated output.
+  Do NOT use this skill for arbitrary web search, single-page fetches, or
+  crawls that span an entire domain without hierarchy constraints — use the
+  `firecrawl` family of skills directly for those.
+allowed-tools:
+  - Bash(firecrawl *)
+  - Bash(npx firecrawl *)
+  - Bash(python3 *)
+  - Bash(mkdir *)
+  - Bash(ls *)
+  - Bash(cat *)
+  - Bash(wc *)
+  - Bash(head *)
+---
+
+# voice-rag-crawler
+
+Turn a single seed URL into a clean, English, RAG-ready Markdown knowledge
+base — with explicit user approval for every branch in the page tree before
+anything is crawled.
+
+This skill is a constrained, opinionated wrapper around the `firecrawl`
+toolchain. If you need ad-hoc scraping, web search, or unrestricted crawling,
+use the [firecrawl skill](../firecrawl/SKILL.md) family directly. This skill
+exists specifically for **voice-agent knowledge-base construction** where
+hierarchy containment, branch-level human approval, and English output are
+non-negotiable.
+
+## Hard contract
+
+The agent MUST honor every one of these rules. Violating any of them
+invalidates the run.
+
+1. **Seed URL = root of the crawl tree.** Treat the path of the seed URL as
+   the root of an inverted tree. The crawl frontier is the set of URLs whose
+   path is a descendant of (or equal to) that root path on the same host.
+2. **Downstream only, never upstream, never siblings.** A URL is in-scope
+   iff:
+   - Same scheme (normalize to `https`)
+   - Same host (case-insensitive, www-stripped match against the seed host)
+   - Path segments start with the seed's path segments
+   - URL has no `?` / `#` parts that change semantics (strip them for the
+     scope check; record the cleaned URL)
+3. **No crawling without per-branch approval.** The agent MUST present the
+   discovered branches to the user via the `AskQuestion` tool and receive an
+   explicit Y/N for each immediate child branch (and, when the tree is deep,
+   recurse on approved branches and ask again). No HTTP fetch beyond the
+   initial `firecrawl map` happens before the tree has been fully approved.
+4. **English output only.** Every Markdown file written into the KB output
+   directory is in English. If the source page is in another language
+   (German, French, etc.), translate it before writing. Keep the original
+   page URL and original-language title in YAML front-matter.
+5. **One page = one Markdown file.** Do not stitch multiple pages into a
+   single doc on the first pass. The downstream KB-builder script may
+   concatenate later, but the raw crawl output stays page-aligned for
+   traceability.
+6. **Idempotent + diff-friendly.** Re-running the skill with the same seed
+   and the same approved tree must produce byte-identical output for pages
+   whose source hasn't changed. Use the helpers in `scripts/`.
+
+If the user pastes a seed URL that would obviously violate rule 2 (e.g. the
+homepage of a giant site), confirm scope before continuing.
+
+## When to use
+
+- "Build a voice RAG KB from `<service-page-url>`"
+- "Crawl this page and every sub-page below it, but nothing above"
+- "I want to approve each subtree before you start fetching"
+- "Translate the result to English"
+- Migrating a public service portal into a voice-agent-ingestible Markdown
+  pack
+
+## When NOT to use
+
+- One-off scrape of a single URL → use `firecrawl-scrape`
+- Web search / topic discovery → use `firecrawl-search`
+- Whole-domain crawl with no hierarchy constraint → use `firecrawl-crawl`
+- Local file parsing → use `firecrawl-parse`
+
+## Prerequisites
+
+Same as the firecrawl skill. Verify with:
+
+```bash
+firecrawl --status
+```
+
+If unauthenticated, see [`firecrawl/rules/install.md`](../firecrawl/rules/install.md).
+
+## End-to-end workflow
+
+The agent MUST walk through these five phases in order and MUST NOT skip the
+approval phase.
+
+### Phase 0 — Lock down inputs
+
+Confirm with the user, in one short turn, all of:
+
+| Input             | Example                                                                      |
+| ----------------- | ---------------------------------------------------------------------------- |
+| **Seed URL**      | `https://www.loerrach-landkreis.de/de/Service-Verwaltung/Kfz-Zulassung`      |
+| **Output dir**    | `docs/` inside the target repo branch (e.g. `~/github/loerrach-kfz-kb/docs/`) |
+| **Target language** | English (default for this skill — only confirm if user says otherwise)     |
+| **Max depth**     | Default `unbounded` within hierarchy. Confirm only if user wants a cap.      |
+| **Page budget**   | Default `200`. Confirm if discovery returns far more than that.              |
+
+Pick a kebab-case slug from the last path segment of the seed (e.g.
+`kfz-zulassung`) and use it as the namespace under `.firecrawl/voice-rag/`
+for all scratch artifacts.
+
+### Phase 1 — Discover (single `firecrawl map`, no scraping yet)
+
+Map URLs without scraping content:
+
+```bash
+mkdir -p .firecrawl/voice-rag/<slug>
+firecrawl map "<seed-url>" --limit 1000 --json \
+  -o .firecrawl/voice-rag/<slug>/map.raw.json
+```
+
+Then run the bundled hierarchy filter to drop everything that isn't a
+descendant of the seed, and to build a tree representation:
+
+```bash
+python3 ~/.claude/skills/voice-rag-crawler/scripts/build_tree.py \
+  --seed "<seed-url>" \
+  --map  .firecrawl/voice-rag/<slug>/map.raw.json \
+  --out  .firecrawl/voice-rag/<slug>/tree.json
+```
+
+`build_tree.py` produces:
+
+- `tree.json` — full in-scope tree with per-node URL + page-count + children
+- `tree.txt`  — human-readable rendering (used as conversation aid)
+- `rejected.txt` — every URL dropped, with the reason (`upstream`,
+  `sibling`, `different-host`, `non-http`, `fragment-only`, etc.). The agent
+  MUST read this file and spot-check rejections before approval, so it can
+  catch genuine descendants that were misclassified.
+
+See [`rules/hierarchy.md`](rules/hierarchy.md) for the exact containment
+rules.
+
+### Phase 2 — Approve (interactive, AskQuestion-driven)
+
+This is the core human-in-the-loop step. The agent MUST NOT shortcut this.
+
+For each **immediate child branch** of the seed (depth-1 nodes in
+`tree.json`), call `AskQuestion` with a Y/N option pair labelled with the
+branch path and its discovered page count. Example prompt the agent should
+construct:
+
+> Branch `/de/Service-Verwaltung/Kfz-Zulassung/Dienstleistungen` — 47 pages.
+> Crawl this whole subtree?
+>
+> - **Yes** — include and recurse into its children
+> - **No** — skip this branch entirely
+> - **Yes, but ask me again at the next level** — include this node only, then ask Y/N on its grandchildren
+
+Approval recursion:
+
+- If the user picks **Yes**: take the entire subtree.
+- If the user picks **No**: prune the entire subtree.
+- If the user picks **Yes, ask me again**: include only the branch root in
+  the approved set, then immediately ask the same Y/N question for each of
+  its direct children.
+
+The agent persists every decision into
+`.firecrawl/voice-rag/<slug>/decisions.json` so re-running the same seed can
+replay without re-asking. The final, fully-resolved list of URLs to crawl is
+written to `approved.txt`.
+
+Before moving on, show the user the final approved-URL count and ask one
+last confirmation: **"Proceed to crawl N pages? [Y/N]"**.
+
+### Phase 3 — Crawl (only approved URLs, parallel, idempotent)
+
+```bash
+mkdir -p .firecrawl/voice-rag/<slug>/pages
+xargs -I {} -P 8 -a .firecrawl/voice-rag/<slug>/approved.txt \
+  bash -c 'firecrawl scrape "{}" --format markdown \
+    -o ".firecrawl/voice-rag/<slug>/pages/$(python3 ~/.claude/skills/voice-rag-crawler/scripts/url_to_slug.py "{}").src.md"'
+```
+
+Each scraped file is the **source-language** Markdown plus minimal
+front-matter (URL, captured-at, source-language). Do not edit these files
+manually — they're the audit trail.
+
+If a page fails (HTTP 4xx/5xx or empty), log it to `failed.txt` and continue.
+Re-running the skill picks failed URLs up automatically.
+
+### Phase 4 — Translate (to English, page-by-page)
+
+For every `*.src.md` that doesn't yet have a sibling `*.en.md`:
+
+1. `Read` the source file.
+2. Translate to fluent English, preserving:
+   - All headings (one-to-one)
+   - All list/table structure
+   - All URLs and email addresses verbatim
+   - Phone numbers, postcodes, street names, and proper nouns verbatim
+   - Front-matter keys; add `language: en` and `source_language: de`
+3. `Write` the result to `<same-slug>.en.md` next to the source.
+
+Two ways to perform the translation:
+
+- **Preferred (default):** the calling agent translates inline, because the
+  voice-RAG use case demands tight control over terminology, glossary, and
+  named-entity preservation. The agent SHOULD build a small glossary file
+  at `.firecrawl/voice-rag/<slug>/glossary.tsv` (German term → preferred
+  English term) and reuse it across pages for consistency.
+- **Fallback:** call an external translation provider (DeepL, OpenAI). Only
+  do this if the user explicitly asks for it.
+
+Translation quality is non-negotiable for a voice agent. If a page is large
+(>2000 lines), translate in chunks aligned on heading boundaries — never cut
+mid-table or mid-list.
+
+### Phase 5 — Build KB
+
+Move the per-page `*.en.md` files into the KB output directory the user
+named in Phase 0, applying a stable, human-readable file-naming scheme:
+
+```
+<output-dir>/<branch-segment>__<page-slug>.md
+```
+
+Then generate a top-level `index.md` in the output directory listing every
+KB doc with one-line English descriptions, so the voice agent has a routing
+table.
+
+Optional final step: emit a `manifest.yml` that mirrors the
+loerrach-abfall-kb convention (URL → topic-doc classification) so the same
+upload-to-ElevenLabs tooling can be reused.
+
+## Tree-rendering convention
+
+When showing branches to the user during Phase 2, render the tree like this
+(produced by `build_tree.py --out-format tree`):
+
+```
+Kfz-Zulassung  (seed, 1 page)
+├── Dienstleistungen          47 pages
+│   ├── Kennzeichen           12 pages
+│   ├── Ummeldung              6 pages
+│   └── Ersatz                 3 pages
+├── Online-Zulassung          11 pages
+├── Standorte                  4 pages
+└── Formulare                  9 pages
+```
+
+Use this rendering verbatim in the conversation so the user sees exactly
+what the approval applies to.
+
+## Output conventions
+
+```
+<output-dir>/
+├── index.md                              # English routing table
+├── manifest.yml                          # optional, ElevenLabs-style
+├── kfz-zulassung__overview.md
+├── dienstleistungen__abmeldung.md
+├── dienstleistungen__wunschkennzeichen.md
+├── ...
+.firecrawl/voice-rag/kfz-zulassung/
+├── map.raw.json
+├── tree.json                             # full discovered tree (in-scope)
+├── tree.txt                              # human-readable rendering
+├── rejected.txt                          # out-of-scope URLs + reasons
+├── decisions.json                        # captured Y/N choices
+├── approved.txt                          # final URL list, one per line
+├── failed.txt                            # URLs that failed to scrape
+├── glossary.tsv                          # source→English glossary
+└── pages/
+    ├── <slug-1>.src.md
+    ├── <slug-1>.en.md
+    ├── <slug-2>.src.md
+    └── <slug-2>.en.md
+```
+
+`.firecrawl/` MUST be in the target repo's `.gitignore`. Only the
+`<output-dir>/*.md` files and `manifest.yml` are committed.
+
+## Resume semantics
+
+Re-running the skill against the same seed:
+
+1. Reuses `decisions.json` — does not re-ask approved/rejected branches
+   unless the tree has changed shape since the last run. Branches that are
+   newly discovered get fresh Y/N questions.
+2. Skips scraping for URLs whose `*.src.md` exists and whose source page
+   hash hasn't drifted (use `firecrawl scrape --format markdown,links` and
+   compare body hash).
+3. Skips translation for `*.en.md` files whose paired `*.src.md` is
+   unchanged.
+
+## Safety rails
+
+- Strip query strings and fragments before adding a URL to the approved
+  set. Never crawl `?print=true` variants or hash anchors as separate
+  pages.
+- Refuse to follow `mailto:`, `tel:`, `javascript:`, or any non-http(s)
+  schemes.
+- If a discovered URL is on a different subdomain of the seed host (e.g.
+  `service.loerrach-landkreis.de` vs `www.loerrach-landkreis.de`), treat
+  it as **out of scope by default** and surface it in `rejected.txt` with
+  reason `different-subdomain`. The user can override by adding the
+  subdomain explicitly via `--allow-subdomain` in Phase 0.
+- Respect `robots.txt`. `firecrawl scrape` does this by default; do not
+  disable it.
+- Throttle: pass `--delay 500` to `firecrawl crawl`-style commands if the
+  upstream site shows signs of rate-limiting (429s in `failed.txt`).
+
+## See also
+
+- [`firecrawl-map`](../firecrawl-map/SKILL.md) — underlying URL discovery
+- [`firecrawl-scrape`](../firecrawl-scrape/SKILL.md) — underlying page fetch
+- [`firecrawl/rules/security.md`](../firecrawl/rules/security.md) — safe
+  output handling
+- [`rules/hierarchy.md`](rules/hierarchy.md) — precise containment rules
+- [`rules/approval.md`](rules/approval.md) — the per-branch Y/N protocol

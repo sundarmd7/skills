@@ -1,0 +1,4 @@
+interface:
+  display_name: "H24 Review Regression Guard"
+  short_description: "Catch recurring H24 review failures before merge"
+  default_prompt: "Use $h24-review-regression-guard to perform a read-only review of this merge request against prior H24 reviewer feedback."

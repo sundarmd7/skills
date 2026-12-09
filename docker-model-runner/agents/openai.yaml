@@ -1,0 +1,4 @@
+interface:
+  display_name: "Docker Model Runner"
+  short_description: "Use Docker local AI model runner"
+  default_prompt: "Use $docker-model-runner to run a local model with Docker Model Runner."

@@ -1,0 +1,10 @@
+.DS_Store
+.trash/
+**/node_modules/
+**/.venv/
+**/venv/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+.env
+.env.*

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Docker Containerization"
+  short_description: "Build production Docker and CI/CD setups"
+  default_prompt: "Use $docker-containerization to containerize this project with production Docker and CI/CD best practices."

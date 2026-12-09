@@ -1,0 +1,4 @@
+interface:
+  display_name: "Interview Me"
+  short_description: "Rigorous technical mock interviews"
+  default_prompt: "Use $interview-me to run a rigorous technical mock interview on my project or resume claim."

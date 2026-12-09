@@ -1,0 +1,6 @@
+interface:
+  display_name: "Presentation"
+  short_description: "Create high-credibility presentation decks for live talks or decision artifacts."
+  default_prompt: "Use $presentation to create a minimal, work-focused deck with direct communication, no meta framing, and per-slide fit verification. First decide whether the artifact is a live talk deck, a decision artifact, or a hybrid. Show the implementation and evidence rather than talking about what the deck is trying to do. If branding is required, also apply the relevant theme skill."
+policy:
+  allow_implicit_invocation: true
